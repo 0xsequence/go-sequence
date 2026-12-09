@@ -3,6 +3,7 @@ package v2
 import (
 	"context"
 	"fmt"
+	"math/big"
 	"testing"
 
 	"github.com/0xsequence/ethkit/ethwallet"
@@ -416,4 +417,65 @@ func TestReduceSignature(t *testing.T) {
 	fmt.Println()
 
 	assert.LessOrEqual(t, len(hexutil.Encode(reEncodedSignature)), len(signature))
+}
+
+func TestNestedLeafRecover(t *testing.T) {
+	owner := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	digest := Digest(common.HexToHash("0x1234"), owner, big.NewInt(1))
+
+	t.Run("recovers the nested config", func(t *testing.T) {
+		config := &WalletConfig{
+			Threshold_:  1,
+			Checkpoint_: 0,
+			Tree: &WalletConfigTreeNestedLeaf{
+				Weight:    1,
+				Threshold: 1,
+				Tree:      &WalletConfigTreeAddressLeaf{Weight: 1, Address: owner},
+			},
+		}
+
+		signature := &regularSignature{
+			isRegular:  true,
+			threshold:  config.Threshold_,
+			checkpoint: config.Checkpoint_,
+			tree:       config.Tree.buildSignatureTree(nil),
+		}
+		data, err := signature.Data()
+		require.NoError(t, err)
+
+		decoded, err := Core.DecodeSignature(data)
+		require.NoError(t, err)
+
+		recovered, weight, err := decoded.Recover(context.Background(), digest, nil)
+		require.NoError(t, err)
+		assert.Equal(t, config.ImageHash().Hash, recovered.ImageHash().Hash)
+		assert.Equal(t, int64(0), weight.Int64())
+	})
+
+	t.Run("nested weight and threshold are part of the image hash", func(t *testing.T) {
+		config := &WalletConfig{
+			Threshold_:  1,
+			Checkpoint_: 0,
+			Tree:        &WalletConfigTreeAddressLeaf{Weight: 1, Address: owner},
+		}
+
+		// threshold 1, checkpoint 0, nested leaf (weight 1, threshold 0) over a node leaf
+		// holding the config tree's image hash, with no signer signatures
+		data := append([]byte{
+			byte(signatureTypeRegular), 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+			byte(signatureLeafTypeNested), 0x01, 0x00, 0x00, 0x00, 0x00, 0x21,
+			byte(signatureLeafTypeNode),
+		}, config.Tree.ImageHash().Bytes()...)
+
+		decoded, err := Core.DecodeSignature(data)
+		require.NoError(t, err)
+
+		recovered, weight, err := decoded.Recover(context.Background(), digest, nil)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), weight.Int64())
+		assert.NotEqual(t, config.ImageHash().Hash, recovered.ImageHash().Hash)
+
+		_, ok := recovered.Tree.(*WalletConfigTreeNestedLeaf)
+		assert.True(t, ok)
+	})
 }
