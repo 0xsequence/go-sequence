@@ -417,3 +417,166 @@ func TestReduceSignature(t *testing.T) {
 
 	assert.LessOrEqual(t, len(hexutil.Encode(reEncodedSignature)), len(signature))
 }
+
+func signWith(payload core.Payload, eoas ...*ethwallet.Wallet) core.SigningFunction {
+	return func(ctx context.Context, signer core.Signer, signatures []core.SignerSignature) (core.SignerSignatureType, []byte, error) {
+		for _, eoa := range eoas {
+			if signer.Address == eoa.Address() {
+				sig, err := eoa.SignMessage(payload.Digest().Bytes())
+				return core.SignerSignatureTypeEthSign, sig, err
+			}
+		}
+		return 0, nil, nil
+	}
+}
+
+func recoverSignature(t *testing.T, config *WalletConfig, payload core.Payload, eoas ...*ethwallet.Wallet) (*WalletConfig, int64) {
+	t.Helper()
+
+	signature, err := config.BuildRegularSignature(context.Background(), signWith(payload, eoas...), false)
+	require.NoError(t, err)
+	data, err := signature.Data()
+	require.NoError(t, err)
+
+	decoded, err := Core.DecodeSignature(data)
+	require.NoError(t, err)
+	recovered, weight, err := decoded.Recover(context.Background(), payload, nil)
+	require.NoError(t, err)
+
+	return recovered, weight.Int64()
+}
+
+func TestNestedLeafRecover(t *testing.T) {
+	eoas := make([]*ethwallet.Wallet, 5)
+	for i := range eoas {
+		var err error
+		eoas[i], err = ethwallet.NewWalletFromRandomEntropy()
+		require.NoError(t, err)
+	}
+
+	payload := Digest(crypto.Keccak256Hash([]byte("hello")), common.Address{})
+
+	signer := func(i int, weight uint8) *WalletConfigTreeAddressLeaf {
+		return &WalletConfigTreeAddressLeaf{Weight: weight, Address: eoas[i].Address()}
+	}
+
+	tests := []struct {
+		name    string
+		config  *WalletConfig
+		signers []*ethwallet.Wallet
+		weight  int64
+	}{
+		{
+			name: "nested leaf",
+			config: &WalletConfig{
+				Threshold_: 1,
+				Tree:       &WalletConfigTreeNestedLeaf{Weight: 1, Threshold: 1, Tree: signer(0, 1)},
+			},
+			signers: eoas[:1],
+			weight:  1,
+		},
+		{
+			name: "nested leaf next to a signer",
+			config: &WalletConfig{
+				Threshold_:  2,
+				Checkpoint_: 3,
+				Tree: WalletConfigTreeNodes(
+					signer(0, 1),
+					&WalletConfigTreeNestedLeaf{Weight: 1, Threshold: 2, Tree: WalletConfigTreeNodes(signer(1, 1), signer(2, 1))},
+				),
+			},
+			signers: eoas[:3],
+			weight:  2,
+		},
+		{
+			name: "nested leaf below its threshold",
+			config: &WalletConfig{
+				Threshold_:  2,
+				Checkpoint_: 3,
+				Tree: WalletConfigTreeNodes(
+					signer(0, 1),
+					&WalletConfigTreeNestedLeaf{Weight: 1, Threshold: 2, Tree: WalletConfigTreeNodes(signer(1, 1), signer(2, 1))},
+				),
+			},
+			signers: eoas[1:2],
+			weight:  0,
+		},
+		{
+			name: "nested in nested",
+			config: &WalletConfig{
+				Threshold_: 2,
+				Tree: &WalletConfigTreeNestedLeaf{Weight: 2, Threshold: 1, Tree: WalletConfigTreeNodes(
+					signer(3, 0),
+					&WalletConfigTreeNestedLeaf{Weight: 1, Threshold: 1, Tree: signer(4, 1)},
+				)},
+			},
+			signers: eoas[4:5],
+			weight:  2,
+		},
+		{
+			name: "nested subdigest and static signer leaves",
+			config: &WalletConfig{
+				Threshold_:  3,
+				Checkpoint_: 9,
+				Tree: &WalletConfigTreeNestedLeaf{Weight: 3, Threshold: 5, Tree: WalletConfigTreeNodes(
+					WalletConfigTreeSubdigestLeaf{Subdigest: payload.Digest().Hash},
+					signer(0, 1),
+					WalletConfigTreeSubdigestLeaf{Subdigest: common.HexToHash("0xdead")},
+				)},
+			},
+			weight: 3,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			recovered, weight := recoverSignature(t, test.config, payload, test.signers...)
+			assert.Equal(t, test.config.ImageHash().Hash, recovered.ImageHash().Hash)
+			assert.Equal(t, test.weight, weight)
+		})
+	}
+}
+
+func TestNestedLeafRecoverWeightAndThreshold(t *testing.T) {
+	eoa, err := ethwallet.NewWalletFromRandomEntropy()
+	require.NoError(t, err)
+
+	payload := Digest(crypto.Keccak256Hash([]byte("hello")), common.Address{})
+	tree := &WalletConfigTreeAddressLeaf{Weight: 1, Address: eoa.Address()}
+
+	configs := []*WalletConfig{
+		{Threshold_: 1, Tree: tree},
+		{Threshold_: 1, Tree: &WalletConfigTreeNestedLeaf{Weight: 1, Threshold: 1, Tree: tree}},
+		{Threshold_: 1, Tree: &WalletConfigTreeNestedLeaf{Weight: 2, Threshold: 1, Tree: tree}},
+		{Threshold_: 1, Tree: &WalletConfigTreeNestedLeaf{Weight: 1, Threshold: 0, Tree: tree}},
+	}
+
+	imageHashes := map[common.Hash]struct{}{}
+	for _, config := range configs {
+		recovered, _ := recoverSignature(t, config, payload, eoa)
+		assert.Equal(t, config.ImageHash().Hash, recovered.ImageHash().Hash)
+		imageHashes[recovered.ImageHash().Hash] = struct{}{}
+	}
+	assert.Len(t, imageHashes, len(configs))
+}
+
+func TestNestedLeafImageHash(t *testing.T) {
+	// sequence.js packages/core/tests/v2/config.spec.ts, "Hash nested leaf"
+	sampleTree1 := WalletConfigTreeNodes(
+		&WalletConfigTreeAddressLeaf{Weight: 2, Address: common.HexToAddress("0x07ab71Fe97F9122a2dBE3797aa441623f5a59DB1")},
+		WalletConfigTreeNodes(
+			WalletConfigTreeNodes(
+				WalletConfigTreeSubdigestLeaf{Subdigest: common.HexToHash("0xb374baf809e388014912ca7020c8ef51ad68591db3f010f9e35a77c15d4d6bed")},
+				WalletConfigTreeSubdigestLeaf{Subdigest: common.HexToHash("0x787c83a19321fc70f8653f8faa39cce60bf26cac51c25df1b0634eb7ddbe0c60")},
+			),
+			&WalletConfigTreeAddressLeaf{Weight: 1, Address: common.HexToAddress("0xdafea492d9c6733ae3d56b7ed1adb60692c98bc5")},
+		),
+	)
+	leaf := &WalletConfigTreeNestedLeaf{Weight: 90, Threshold: 211, Tree: sampleTree1}
+	expected := common.HexToHash("0x6cca65d12b31379a7b429e43443969524821e57d2c6a7fafae8e30bd31a5295b")
+
+	assert.Equal(t, expected, leaf.ImageHash().Hash)
+
+	recovered, _ := recoverSignature(t, &WalletConfig{Threshold_: 1, Tree: leaf}, Digest(crypto.Keccak256Hash([]byte("hello")), common.Address{}))
+	assert.Equal(t, expected, recovered.Tree.ImageHash().Hash)
+}

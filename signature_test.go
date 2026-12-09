@@ -1,6 +1,7 @@
 package sequence_test
 
 import (
+	"context"
 	"math/big"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/0xsequence/ethkit/go-ethereum/crypto"
 	"github.com/0xsequence/go-sequence"
 	"github.com/0xsequence/go-sequence/core"
+	v2 "github.com/0xsequence/go-sequence/core/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -708,3 +710,48 @@ func areSignaturesIsomorphic(a *signature, b *signature) bool {
 	return true
 }
 */
+
+func TestV2IsValidUndeployedSignatureNestedLeaf(t *testing.T) {
+	eoa1, err := ethwallet.NewWalletFromRandomEntropy()
+	require.NoError(t, err)
+	eoa2, err := ethwallet.NewWalletFromRandomEntropy()
+	require.NoError(t, err)
+	eoa3, err := ethwallet.NewWalletFromRandomEntropy()
+	require.NoError(t, err)
+
+	config := &v2.WalletConfig{
+		Threshold_: 2,
+		Tree: v2.WalletConfigTreeNodes(
+			&v2.WalletConfigTreeAddressLeaf{Weight: 1, Address: eoa1.Address()},
+			&v2.WalletConfigTreeNestedLeaf{Weight: 1, Threshold: 2, Tree: v2.WalletConfigTreeNodes(
+				&v2.WalletConfigTreeAddressLeaf{Weight: 1, Address: eoa2.Address()},
+				&v2.WalletConfigTreeAddressLeaf{Weight: 1, Address: eoa3.Address()},
+			)},
+		),
+	}
+
+	walletContext := sequence.V2SequenceContext()
+	wallet, err := sequence.AddressFromWalletConfig(config, walletContext)
+	require.NoError(t, err)
+
+	chainID := big.NewInt(1)
+	digest := sequence.MessageDigest([]byte("hello world!"))
+	subdigest := v2.Digest(digest, wallet, chainID).Digest()
+
+	signature, err := config.BuildRegularSignature(context.Background(), func(ctx context.Context, signer core.Signer, signatures []core.SignerSignature) (core.SignerSignatureType, []byte, error) {
+		for _, eoa := range []*ethwallet.Wallet{eoa1, eoa2, eoa3} {
+			if signer.Address == eoa.Address() {
+				sig, err := eoa.SignMessage(subdigest.Bytes())
+				return core.SignerSignatureTypeEthSign, sig, err
+			}
+		}
+		return 0, nil, nil
+	})
+	require.NoError(t, err)
+	data, err := signature.Data()
+	require.NoError(t, err)
+
+	isValid, err := sequence.V2IsValidUndeployedSignature(wallet, digest, data, walletContext, chainID, nil)
+	assert.NoError(t, err)
+	assert.True(t, isValid)
+}
