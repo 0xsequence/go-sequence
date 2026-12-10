@@ -1340,10 +1340,12 @@ func (l *signatureTreeNestedLeaf) recover(ctx context.Context, payload core.Payl
 		return nil, nil, fmt.Errorf("unable to recover nested leaf: %w", err)
 	}
 
+	leaf := &WalletConfigTreeNestedLeaf{Weight: l.weight, Threshold: l.threshold, Tree: tree}
+
 	if weight.Cmp(new(big.Int).SetUint64(uint64(l.threshold))) >= 0 {
-		return tree, new(big.Int).SetUint64(uint64(l.weight)), nil
+		return leaf, new(big.Int).SetUint64(uint64(l.weight)), nil
 	} else {
-		return tree, new(big.Int), nil
+		return leaf, new(big.Int), nil
 	}
 }
 
