@@ -132,3 +132,23 @@ func TestValidateEIP6492Offchain_RequiresRPC(t *testing.T) {
 	// err may be nil (contract returned false) or non-nil (execution reverted etc.)
 	_ = err
 }
+
+func TestValidateEIP6492RejectsZeroSigner(t *testing.T) {
+	// r = s = 0: ecrecover yields the zero address for this signature
+	junk := make([]byte, 65)
+	junk[64] = 27
+	hash := common.HexToHash("0x01")
+
+	// the zero signer is refused before any provider call, so a nil provider is fine
+	valid, err := ValidateEIP6492(context.Background(), nil, common.Address{}, hash, junk, nil)
+	assert.False(t, valid)
+	assert.ErrorIs(t, err, ErrZeroSigner)
+
+	valid, err = ValidateEIP6492Offchain(context.Background(), nil, common.Address{}, hash, junk, nil)
+	assert.False(t, valid)
+	assert.ErrorIs(t, err, ErrZeroSigner)
+
+	valid, err = ValidateEIP6492Onchain(context.Background(), nil, common.Address{}, hash, junk, nil)
+	assert.False(t, valid)
+	assert.ErrorIs(t, err, ErrZeroSigner)
+}

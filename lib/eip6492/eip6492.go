@@ -3,6 +3,7 @@ package eip6492
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -214,6 +215,10 @@ func DecodeEIP6492Signature(signature []byte) (common.Address, []byte, []byte, e
 	return create2Factory, factoryCalldata, sigToValidate, nil
 }
 
+// ErrZeroSigner is returned when a signature is validated for the zero address. Nobody holds its
+// key, and validators that fall back to ecrecover treat an invalid signature as signed by it.
+var ErrZeroSigner = errors.New("eip6492: signer is the zero address")
+
 func ValidateEIP6492(
 	ctx context.Context,
 	provider *ethrpc.Provider,
@@ -222,6 +227,9 @@ func ValidateEIP6492(
 	signature []byte,
 	block *big.Int,
 ) (bool, error) {
+	if signer == (common.Address{}) {
+		return false, ErrZeroSigner
+	}
 	validatorAddr := common.HexToAddress(EIP_6492_ADDRESS)
 	code, err := provider.CodeAt(ctx, validatorAddr, block)
 	if err == nil && len(code) > 0 {
@@ -244,6 +252,9 @@ func ValidateEIP6492Offchain(
 	signature []byte,
 	block *big.Int,
 ) (bool, error) {
+	if signer == (common.Address{}) {
+		return false, ErrZeroSigner
+	}
 	base, err := ethcoder.AbiCoder(
 		[]string{"address", "bytes32", "bytes"}, []interface{}{
 			signer, hash, signature,
@@ -288,6 +299,9 @@ func ValidateEIP6492Onchain(
 	signature []byte,
 	block *big.Int,
 ) (bool, error) {
+	if signer == (common.Address{}) {
+		return false, ErrZeroSigner
+	}
 	calldata, err := ethcoder.AbiEncodeMethodCalldata(
 		"isValidSigWithSideEffects(address,bytes32,bytes)",
 		[]interface{}{signer, hash, signature},
